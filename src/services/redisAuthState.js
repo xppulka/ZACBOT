@@ -1,34 +1,33 @@
 /**
- * Auth state customizado pro Baileys que persiste em Redis em vez de disco.
- * Substitui useMultiFileAuthState.
+ * Credenciais do Baileys no Redis (substitui useMultiFileAuthState).
  *
- * Estrutura de chaves:
- *   wa:session:{userId}:creds                     -> JSON de credenciais
- *   wa:session:{userId}:keys:{type}:{id}          -> JSON de chave Signal
+ *   wa:session:{userId}:creds              credenciais
+ *   wa:session:{userId}:keys:{type}:{id}   chaves Signal
  *
- * Serialização usa BufferJSON do Baileys (lida com Buffer/Uint8Array).
+ * `canWrite` barra gravação tardia: sem ela, um evento atrasado do socket
+ * recriaria no Redis as credenciais de uma sessão que acabou de ser encerrada.
  */
 const { initAuthCreds, BufferJSON, proto } = require('@whiskeysockets/baileys');
 const { redis } = require('../utils/redis');
 
 const NS = 'wa:session';
+const credsKey = (userId) => `${NS}:${userId}:creds`;
+const keyKey = (userId, type, id) => `${NS}:${userId}:keys:${type}:${id}`;
 
-function credsKey(userId) {
-  return `${NS}:${userId}:creds`;
-}
-function keyKey(userId, type, id) {
-  return `${NS}:${userId}:keys:${type}:${id}`;
-}
-function keysScanPattern(userId) {
-  return `${NS}:${userId}:keys:*`;
-}
+async function useRedisAuthState(userId, { canWrite = () => true } = {}) {
+  const raw = await redis.get(credsKey(userId));
+  const creds = raw ? JSON.parse(raw, BufferJSON.reviver) : initAuthCreds();
 
-async function useRedisAuthState(userId) {
-  // Carrega credenciais existentes ou cria novas
-  const credsRaw = await redis.get(credsKey(userId));
-  const creds = credsRaw
-    ? JSON.parse(credsRaw, BufferJSON.reviver)
-    : initAuthCreds();
+  // Gravações em fila: vários creds.update seguidos viram uma escrita só
+  let running = null;
+  let dirty = false;
+  async function drain() {
+    while (dirty) {
+      dirty = false;
+      if (!canWrite()) return;
+      await redis.set(credsKey(userId), JSON.stringify(creds, BufferJSON.replacer));
+    }
+  }
 
   return {
     state: {
@@ -37,15 +36,10 @@ async function useRedisAuthState(userId) {
         get: async (type, ids) => {
           const data = {};
           if (!ids || ids.length === 0) return data;
-
-          const pipeline = redis.pipeline();
-          ids.forEach((id) => pipeline.get(keyKey(userId, type, id)));
-          const results = await pipeline.exec();
-
+          const values = await redis.mget(ids.map((id) => keyKey(userId, type, id)));
           ids.forEach((id, i) => {
-            const [err, value] = results[i];
-            if (err || !value) return;
-            let parsed = JSON.parse(value, BufferJSON.reviver);
+            if (!values[i]) return;
+            let parsed = JSON.parse(values[i], BufferJSON.reviver);
             if (type === 'app-state-sync-key' && parsed) {
               parsed = proto.Message.AppStateSyncKeyData.fromObject(parsed);
             }
@@ -54,65 +48,54 @@ async function useRedisAuthState(userId) {
           return data;
         },
         set: async (data) => {
+          if (!canWrite()) return;
           const pipeline = redis.pipeline();
           for (const type of Object.keys(data)) {
             for (const id of Object.keys(data[type])) {
               const value = data[type][id];
               const k = keyKey(userId, type, id);
-              if (value) {
-                pipeline.set(k, JSON.stringify(value, BufferJSON.replacer));
-              } else {
-                pipeline.del(k);
-              }
+              if (value) pipeline.set(k, JSON.stringify(value, BufferJSON.replacer));
+              else pipeline.del(k);
             }
           }
-          await pipeline.exec();
+          const results = await pipeline.exec();
+          // Chave Signal perdida quebra a conversa: o Baileys repete se lançar
+          const failed = results && results.find(([err]) => err);
+          if (failed) throw failed[0];
         },
       },
     },
-    saveCreds: async () => {
-      await redis.set(
-        credsKey(userId),
-        JSON.stringify(creds, BufferJSON.replacer)
-      );
+    saveCreds: () => {
+      dirty = true;
+      if (!running) running = drain().finally(() => { running = null; });
+      return running;
     },
   };
 }
 
-/**
- * Apaga TODAS as chaves de auth de um userId. Usado em /session/stop e logout.
- * Itera com SCAN para não bloquear o Redis em datasets grandes.
- */
-async function clearRedisAuthState(userId) {
+/** SCAN + DEL, para não travar o Redis em bases grandes. */
+async function deleteByPattern(pattern) {
   let cursor = '0';
-  const pattern = keysScanPattern(userId);
   do {
-    const [next, keys] = await redis.scan(
-      cursor,
-      'MATCH',
-      pattern,
-      'COUNT',
-      200
-    );
+    const [next, keys] = await redis.scan(cursor, 'MATCH', pattern, 'COUNT', 500);
     cursor = next;
-    if (keys.length > 0) {
-      await redis.del(...keys);
-    }
+    if (keys.length > 0) await redis.del(...keys);
   } while (cursor !== '0');
-
-  await redis.del(credsKey(userId));
 }
 
-/**
- * Verifica se um userId tem credenciais salvas (já fez pareamento).
- */
+/** Apaga todas as credenciais de um userId. */
+async function clearRedisAuthState(userId) {
+  await redis.del(credsKey(userId));
+  await deleteByPattern(keyKey(userId, '*', '*'));
+}
+
 async function hasRedisAuthState(userId) {
-  const exists = await redis.exists(credsKey(userId));
-  return exists === 1;
+  return (await redis.exists(credsKey(userId))) === 1;
 }
 
 module.exports = {
   useRedisAuthState,
   clearRedisAuthState,
   hasRedisAuthState,
+  deleteByPattern,
 };

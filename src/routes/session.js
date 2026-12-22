@@ -1,43 +1,137 @@
 /**
  * Rotas REST para gerenciar sessões WhatsApp.
- * Todas exigem header x-api-key.
+ * A autenticação (x-api-key) é aplicada em app.js, antes de ler o corpo.
  */
 const express = require('express');
-const apiKeyAuth = require('../middleware/auth');
+const config = require('../config');
 const {
+  isValidUserId,
   validateUserIdParam,
   validateUserIdBody,
 } = require('../middleware/validateUserId');
 const sessionManager = require('../services/sessionManager');
+const notify = require('../services/notify/manager');
 
 const router = express.Router();
 
-router.use(apiKeyAuth);
+const IDEMPOTENCY_KEY_RE = /^[A-Za-z0-9_.:-]{1,200}$/;
+const MAX_BATCH = 200;
+
+/** Áudio, imagem, presença e leitura não existem no modo que só envia avisos. */
+function refuseNotify(req, res, next) {
+  notify
+    .getStatus(req.body.userId)
+    .then((state) => {
+      if (state.status === 'not_started' || sessionManager.has(req.body.userId)) return next();
+      return res.status(409).json({
+        error: 'not_supported_in_notify_mode',
+        message: 'Esta sessão só envia avisos de texto',
+      });
+    })
+    .catch(next);
+}
 
 /**
  * POST /session/start
- * body: { userId: string }
+ * body: { userId, mode?: "notify" }
  */
 router.post('/start', validateUserIdBody, async (req, res, next) => {
   try {
-    const { userId } = req.body;
-    const state = await sessionManager.startSession(userId);
-    res.json(state);
+    const { userId, mode } = req.body;
+    if (mode !== undefined && mode !== null && mode !== 'notify') {
+      return res.status(400).json({ error: 'invalid_mode', message: 'mode aceita apenas "notify"' });
+    }
+    const isWebhookSession = sessionManager.has(userId);
+    if (mode === 'notify' && isWebhookSession) {
+      return res.status(409).json({
+        error: 'mode_conflict',
+        message: 'A sessão está aberta no modo com webhook; encerre antes de trocar',
+      });
+    }
+    // Sessão de aviso continua de aviso mesmo se esquecerem o mode
+    const useNotify =
+      mode === 'notify' ||
+      (!isWebhookSession && (await notify.getStatus(userId)).status !== 'not_started');
+    if (useNotify) return res.json(await notify.start(userId));
+    if (!config.webhookSecret) {
+      return res.status(503).json({
+        error: 'webhook_not_configured',
+        message: 'Defina WEBHOOK_SECRET para usar o modo com webhook, ou envie mode "notify"',
+      });
+    }
+    return res.json(await sessionManager.startSession(userId));
   } catch (err) {
     if (err.code === 'MAX_SESSIONS_REACHED') {
       return res.status(429).json({ error: 'max_sessions_reached', message: err.message });
     }
-    next(err);
+    return next(err);
+  }
+});
+
+/**
+ * POST /session/pairing-code
+ * body: { userId, phone } -> { code }
+ * Abre a sessão em modo notify, se preciso, e devolve o código de pareamento.
+ */
+router.post('/pairing-code', validateUserIdBody, async (req, res, next) => {
+  try {
+    const { userId, phone } = req.body;
+    if (!phone) return res.status(400).json({ error: 'missing_fields', required: ['phone'] });
+    if (sessionManager.has(userId)) {
+      return res.status(409).json({
+        error: 'mode_conflict',
+        message: 'A sessão está aberta no modo com webhook; encerre antes de trocar',
+      });
+    }
+    return res.json(await notify.pairingCode(userId, phone));
+  } catch (err) {
+    return next(err);
   }
 });
 
 /**
  * GET /session/status/:userId
  */
-router.get('/status/:userId', validateUserIdParam, (req, res) => {
-  const { userId } = req.params;
-  const state = sessionManager.getStatus(userId);
-  res.json(state);
+router.get('/status/:userId', validateUserIdParam, async (req, res, next) => {
+  try {
+    const { userId } = req.params;
+    res.json(sessionManager.has(userId)
+      ? sessionManager.getStatus(userId)
+      : await notify.getStatus(userId));
+  } catch (err) {
+    next(err);
+  }
+});
+
+/**
+ * POST /session/status-batch
+ * body: { userIds: string[] } (até 200) -> { sessions: [{ userId, status, phone, lastError }] }
+ */
+router.post('/status-batch', async (req, res, next) => {
+  try {
+    const { userIds } = req.body || {};
+    if (!Array.isArray(userIds) || userIds.length > MAX_BATCH) {
+      return res.status(400).json({
+        error: 'invalid_userIds',
+        message: `userIds deve ser uma lista com até ${MAX_BATCH} itens`,
+      });
+    }
+    if (!userIds.every(isValidUserId)) {
+      return res.status(400).json({
+        error: 'invalid_userId',
+        message: 'userId deve ter 3-64 caracteres alfanuméricos, _ ou -',
+      });
+    }
+    const states = await notify.getStatuses(userIds);
+    return res.json({
+      sessions: states.map((state, i) => {
+        const s = sessionManager.has(userIds[i]) ? sessionManager.getStatus(userIds[i]) : state;
+        return { userId: s.userId, status: s.status, phone: s.phone, lastError: s.lastError };
+      }),
+    });
+  } catch (err) {
+    return next(err);
+  }
 });
 
 /**
@@ -48,16 +142,17 @@ router.get('/list', (_req, res) => {
   res.json({
     counts: sessionManager.countByStatus(),
     sessions: sessionManager.listSessions(),
+    notify: { counts: notify.counts(), sessions: notify.list() },
   });
 });
 
 /**
  * POST /session/send
- * body: { userId, number, message }
+ * body: { userId, number, message, idempotencyKey? }
  */
 router.post('/send', validateUserIdBody, async (req, res, next) => {
   try {
-    const { userId, number, message } = req.body || {};
+    const { userId, number, message, idempotencyKey } = req.body || {};
     if (!number || !message) {
       return res
         .status(400)
@@ -68,14 +163,30 @@ router.post('/send', validateUserIdBody, async (req, res, next) => {
         .status(400)
         .json({ error: 'invalid_message', message: 'message deve ser string até 4096 chars' });
     }
+    const hasKey = idempotencyKey !== undefined && idempotencyKey !== null;
+    if (hasKey && !(typeof idempotencyKey === 'string' && IDEMPOTENCY_KEY_RE.test(idempotencyKey))) {
+      return res.status(400).json({
+        error: 'invalid_idempotencyKey',
+        message: 'idempotencyKey deve ter até 200 caracteres entre letras, números e _ . : -',
+      });
+    }
 
-    const result = await sessionManager.sendMessage(userId, number, message);
-    res.json(result);
+    if (sessionManager.has(userId)) {
+      if (hasKey) {
+        return res.status(400).json({
+          error: 'idempotency_requires_notify_mode',
+          message: 'idempotencyKey só vale para sessões em modo notify',
+        });
+      }
+      return res.json(await sessionManager.sendMessage(userId, number, message));
+    }
+    const result = await notify.send({ userId, number, message, idempotencyKey });
+    return res.status(result.status === 'queued' ? 202 : 200).json(result);
   } catch (err) {
     if (err.code === 'SESSION_NOT_CONNECTED') {
       return res.status(409).json({ error: 'session_not_connected', message: err.message });
     }
-    next(err);
+    return next(err);
   }
 });
 
@@ -84,7 +195,7 @@ router.post('/send', validateUserIdBody, async (req, res, next) => {
  * body: { userId, number, audioBase64, mimeType? }
  * Envia áudio como mensagem de voz (PTT) no WhatsApp.
  */
-router.post('/send-audio', validateUserIdBody, async (req, res, next) => {
+router.post('/send-audio', validateUserIdBody, refuseNotify, async (req, res, next) => {
   try {
     const { userId, number, audioBase64, mimeType } = req.body || {};
     if (!number || !audioBase64) {
@@ -139,7 +250,7 @@ router.post('/send-audio', validateUserIdBody, async (req, res, next) => {
  * body: { userId, number, imageBase64, mimeType?, caption? }
  * Envia imagem (jpeg/png/webp) com legenda opcional.
  */
-router.post('/send-image', validateUserIdBody, async (req, res, next) => {
+router.post('/send-image', validateUserIdBody, refuseNotify, async (req, res, next) => {
   try {
     const { userId, number, imageBase64, mimeType, caption } = req.body || {};
     if (!number || !imageBase64) {
@@ -200,7 +311,7 @@ router.post('/send-image', validateUserIdBody, async (req, res, next) => {
  * Envia presença pro contato (digitando, online, offline...) e subscribe
  * pra começar a receber a presença do outro lado.
  */
-router.post('/presence', validateUserIdBody, async (req, res, next) => {
+router.post('/presence', validateUserIdBody, refuseNotify, async (req, res, next) => {
   try {
     const { userId, jid, presence } = req.body || {};
     if (!jid || !presence) {
@@ -227,7 +338,7 @@ router.post('/presence', validateUserIdBody, async (req, res, next) => {
  * body: { userId, messageKeys: [{ remoteJid, id, fromMe?, participant? }] }
  * Marca mensagens como lidas (envia read receipt — duplo check azul).
  */
-router.post('/mark-read', validateUserIdBody, async (req, res, next) => {
+router.post('/mark-read', validateUserIdBody, refuseNotify, async (req, res, next) => {
   try {
     const { userId, messageKeys } = req.body || {};
     if (!Array.isArray(messageKeys)) {
@@ -267,7 +378,7 @@ router.get('/contact-presence/:userId/:jid', validateUserIdParam, (req, res) => 
 router.post('/stop', validateUserIdBody, async (req, res, next) => {
   try {
     const { userId } = req.body;
-    await sessionManager.stopSession(userId);
+    await (sessionManager.has(userId) ? sessionManager.stopSession(userId) : notify.stop(userId));
     res.json({ ok: true, userId });
   } catch (err) {
     next(err);

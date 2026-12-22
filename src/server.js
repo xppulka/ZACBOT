@@ -1,74 +1,40 @@
-/**
- * Entrypoint do servidor Express.
- * Healthcheck público + rotas de sessão protegidas por API key.
- */
-const express = require('express');
-const cors = require('cors');
-
+/** Entrypoint: sobe o HTTP, restaura as sessões e cuida do desligamento. */
 const config = require('./config');
 const logger = require('./utils/logger');
-const { ping: redisPing } = require('./utils/redis');
-const { getDLQSize } = require('./utils/webhook');
-
-const sessionRoutes = require('./routes/session');
+const { redis } = require('./utils/redis');
+const { createApp } = require('./app');
 const sessionManager = require('./services/sessionManager');
+const notify = require('./services/notify/manager');
+const { cleanupLegacy } = require('./services/legacyCleanup');
 
-const app = express();
-
-app.use(cors());
-app.use(express.json({ limit: '32mb' }));
-
-// Healthcheck público — Railway/Render usam isso pra liveness
-app.get('/health', async (_req, res) => {
-  const redisOk = await redisPing();
-  const dlq = await getDLQSize();
-  res.status(redisOk ? 200 : 503).json({
-    ok: redisOk,
-    redis: redisOk ? 'connected' : 'down',
-    sessions: sessionManager.countByStatus(),
-    dlqSize: dlq,
-    uptime: process.uptime(),
-    version: '5.4.1',
-    build: 'last-seen-cache-2026-04-20',
-    features: {
-      inboundAudioBase64: true,
-      inboundImageBase64: true,
-      outboundImage: true,
-      presence: true,
-      readReceipts: true,
-      lastSeen: true,
-    },
-  });
-});
-
-app.use('/session', sessionRoutes);
-
-// Handler global de erros
-// eslint-disable-next-line no-unused-vars
-app.use((err, _req, res, _next) => {
-  logger.error({ err: err.message, stack: err.stack }, 'Erro não tratado');
-  res.status(500).json({ error: 'internal_error', message: err.message });
-});
-
-const server = app.listen(config.port, async () => {
-  logger.info('================================================');
-  logger.info('🟢 BACKEND v5.4.1 — last-seen cache');
-  logger.info(`🚀 Escutando em :${config.port}`);
-  logger.info('================================================');
-
-  try {
-    const restored = await sessionManager.restoreAllSessions();
-    logger.info(`♻️  ${restored} sessão(ões) restaurada(s) do Redis`);
-  } catch (err) {
-    logger.error({ err: err.message }, 'Falha ao restaurar sessões');
+const server = createApp().listen(config.port, async () => {
+  logger.info({ port: config.port }, 'Servidor no ar');
+  if (config.legacyCleanup) {
+    await cleanupLegacy({ erase: config.legacyCleanup === 'apagar' }).then(
+      (report) => logger.info(report, 'Limpeza do modo com webhook'),
+      (err) => logger.error({ err: err.message }, 'Falha na limpeza')
+    );
+  }
+  // Em paralelo: um modo não espera a restauração do outro
+  const results = await Promise.allSettled([
+    notify.startMaintenance(),
+    sessionManager.restoreAllSessions(),
+  ]);
+  for (const r of results) {
+    if (r.status === 'rejected') logger.error({ err: r.reason.message }, 'Falha ao restaurar sessões');
   }
 });
 
-// Encerramento gracioso
+let stopping = false;
 async function gracefulShutdown(signal) {
-  logger.info(`${signal} recebido, encerrando...`);
-  server.close(() => logger.info('HTTP server fechado'));
-  await sessionManager.shutdownAll();
+  if (stopping) return;
+  stopping = true;
+  logger.info({ signal }, 'Encerrando');
+  const closed = new Promise((resolve) => { server.close(resolve); });
+  await Promise.allSettled([notify.shutdown(), sessionManager.shutdownAll()]);
+  server.closeIdleConnections();
+  await Promise.race([closed, new Promise((r) => { setTimeout(r, 2000); })]);
+  await redis.quit().catch(() => {});
   process.exit(0);
 }
 

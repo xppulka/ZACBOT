@@ -103,6 +103,8 @@ async function getDLQSize() {
   }
 }
 
+const clearDLQ = () => redis.del(DLQ_KEY);
+
 function sleep(ms) {
   return new Promise((r) => setTimeout(r, ms));
 }
@@ -111,4 +113,4 @@ function cryptoRandom() {
   return crypto.randomBytes(8).toString('hex');
 }
 
-module.exports = { sendToWebhook, getDLQSize, signBody };
+module.exports = { sendToWebhook, getDLQSize, clearDLQ, signBody };

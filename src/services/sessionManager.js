@@ -13,7 +13,7 @@ const { redis } = require('../utils/redis');
 const presenceManager = require('./presenceManager');
 const logger = require('../utils/logger');
 const config = require('../config');
-const { convertToOggOpus } = require('../utils/audio');
+const { phoneFromJid } = require('../utils/phone');
 
 const ACTIVE_SET = 'wa:sessions:active';
 
@@ -42,16 +42,13 @@ function getOrCreateSessionRecord(userId) {
 }
 
 async function startSession(userId) {
-  const record = getOrCreateSessionRecord(userId);
-
-  if (record.status === 'connected') {
-    return publicState(record);
-  }
-  if (record.starting) {
-    return publicState(record);
+  const existing = sessions.get(userId);
+  if (existing && (existing.status === 'connected' || existing.starting)) {
+    return publicState(existing);
   }
 
-  if (sessions.size >= config.maxSessionsPerInstance && !sessions.has(userId)) {
+  // Antes de criar o registro, senão a própria sessão nova nunca bate no teto
+  if (!existing && sessions.size >= config.maxSessionsPerInstance) {
     const err = new Error(
       `Limite de ${config.maxSessionsPerInstance} sessões por instância atingido`
     );
@@ -59,6 +56,10 @@ async function startSession(userId) {
     throw err;
   }
 
+  const record = getOrCreateSessionRecord(userId);
+  // Reconexão agendada abriria um segundo socket para a mesma conta
+  clearTimeout(record.reconnectTimer);
+  record.reconnectTimer = null;
   record.starting = true;
   try {
     await redis.sadd(ACTIVE_SET, userId);
@@ -96,10 +97,12 @@ function listSessions() {
 }
 
 function countByStatus() {
-  const counts = { total: 0, connected: 0, waiting_qr: 0, reconnecting: 0, disconnected: 0 };
+  const counts = {
+    total: 0, connecting: 0, connected: 0, waiting_qr: 0, reconnecting: 0, disconnected: 0, logged_out: 0,
+  };
   for (const record of sessions.values()) {
     counts.total++;
-    if (counts[record.status] !== undefined) counts[record.status]++;
+    counts[record.status]++;
   }
   return counts;
 }
@@ -143,11 +146,10 @@ async function sendMessage(userId, number, message) {
     });
 
   record.contactQueues.set(jid, next);
-  next.finally(() => {
-    if (record.contactQueues.get(jid) === next) {
-      record.contactQueues.delete(jid);
-    }
-  });
+  const release = () => {
+    if (record.contactQueues.get(jid) === next) record.contactQueues.delete(jid);
+  };
+  next.then(release, release);
 
   return next;
 }
@@ -182,6 +184,7 @@ async function sendAudioMessage(userId, number, audioBuffer, mimeType) {
   let finalMime = 'audio/ogg; codecs=opus';
   if (!alreadyOgg) {
     try {
+      const { convertToOggOpus } = require('../utils/audio');
       const converted = await convertToOggOpus(audioBuffer);
       finalBuffer = converted.buffer;
       finalMime = converted.mimeType;
@@ -227,11 +230,10 @@ async function sendAudioMessage(userId, number, audioBuffer, mimeType) {
     });
 
   record.contactQueues.set(jid, next);
-  next.finally(() => {
-    if (record.contactQueues.get(jid) === next) {
-      record.contactQueues.delete(jid);
-    }
-  });
+  const release = () => {
+    if (record.contactQueues.get(jid) === next) record.contactQueues.delete(jid);
+  };
+  next.then(release, release);
 
   return next;
 }
@@ -275,11 +277,10 @@ async function sendImageMessage(userId, number, imageBuffer, mimeType, caption) 
     });
 
   record.contactQueues.set(jid, next);
-  next.finally(() => {
-    if (record.contactQueues.get(jid) === next) {
-      record.contactQueues.delete(jid);
-    }
-  });
+  const release = () => {
+    if (record.contactQueues.get(jid) === next) record.contactQueues.delete(jid);
+  };
+  next.then(release, release);
 
   return next;
 }
@@ -362,6 +363,7 @@ async function markMessagesAsRead(userId, messageKeys) {
 async function stopSession(userId) {
   const record = sessions.get(userId);
   if (record) {
+    record.stopped = true; // barra reconexão e gravação tardia de credenciais
     if (record.reconnectTimer) {
       clearTimeout(record.reconnectTimer);
       record.reconnectTimer = null;
@@ -389,6 +391,7 @@ async function stopSession(userId) {
 async function shutdownAll() {
   const tasks = [];
   for (const [userId, record] of sessions.entries()) {
+    record.stopped = true;
     if (record.reconnectTimer) clearTimeout(record.reconnectTimer);
     if (record.sock) {
       tasks.push(
@@ -420,6 +423,7 @@ async function restoreAllSessions() {
     try {
       await startSession(userId);
       count++;
+      await sleep(config.restoreStaggerMs);
     } catch (err) {
       logger.error({ err: err.message, userId }, 'Falha ao restaurar sessão');
     }
@@ -434,6 +438,8 @@ function publicState(record) {
     userId: record.userId,
     status: record.status,
     qr: record.qr,
+    phone: phoneFromJid(record.sock?.user?.id),
+    lastError: record.lastError,
     reconnectAttempts: record.reconnectAttempts,
   };
 }
@@ -494,6 +500,7 @@ function sleep(ms) {
 }
 
 module.exports = {
+  has: (userId) => sessions.has(userId),
   startSession,
   getStatus,
   listSessions,

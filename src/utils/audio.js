@@ -4,16 +4,10 @@
  * pelo ffmpeg antes de serem enviados.
  */
 const { spawn } = require('child_process');
-const ffmpegStatic = (() => {
-  try { return require('ffmpeg-static'); } catch { return null; }
-})();
 const logger = require('./logger');
 
-// Em Alpine/musl o binário do ffmpeg-static às vezes não roda; o Dockerfile
-// instala ffmpeg do sistema como fallback. Tenta primeiro o do sistema (PATH),
-// depois o ffmpeg-static.
+// O Dockerfile instala o ffmpeg do sistema
 const FFMPEG_BIN = process.env.FFMPEG_PATH || 'ffmpeg';
-const FFMPEG_FALLBACK = ffmpegStatic;
 
 /**
  * Converte um Buffer de áudio em qualquer formato suportado pelo ffmpeg
@@ -25,15 +19,7 @@ async function convertToOggOpus(inputBuffer) {
     throw new Error('Buffer de áudio vazio');
   }
 
-  // Tenta ffmpeg do sistema primeiro; se falhar com ENOENT, cai pro estático.
-  try {
-    return await runFfmpeg(FFMPEG_BIN, inputBuffer);
-  } catch (err) {
-    if (err && err.code === 'ENOENT' && FFMPEG_FALLBACK) {
-      return runFfmpeg(FFMPEG_FALLBACK, inputBuffer);
-    }
-    throw err;
-  }
+  return runFfmpeg(FFMPEG_BIN, inputBuffer);
 }
 
 function runFfmpeg(bin, inputBuffer) {

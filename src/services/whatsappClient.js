@@ -10,8 +10,6 @@
  *   - envio ao webhook do Lovable + resposta automática
  */
 const {
-  default: makeWASocket,
-  fetchLatestBaileysVersion,
   DisconnectReason,
   downloadMediaMessage,
 } = require('@whiskeysockets/baileys');
@@ -19,6 +17,7 @@ const { Boom } = require('@hapi/boom');
 const QRCode = require('qrcode');
 const pino = require('pino');
 
+const baileys = require('../utils/baileys');
 const { sendToWebhook } = require('../utils/webhook');
 const { useRedisAuthState, clearRedisAuthState } = require('./redisAuthState');
 const { redis } = require('../utils/redis');
@@ -28,12 +27,16 @@ const config = require('../config');
 const ACTIVE_SET = 'wa:sessions:active';
 
 async function createWhatsAppClient({ userId, record, logger }) {
-  const { state, saveCreds } = await useRedisAuthState(userId);
-  const { version } = await fetchLatestBaileysVersion();
+  const { state, saveCreds } = await useRedisAuthState(userId, {
+    canWrite: () => !record.stopped,
+  });
+  const version = await baileys.getWaVersion();
+  if (record.stopped) return null; // encerrada enquanto esperávamos
 
   logger.info({ version }, 'Iniciando socket Baileys');
 
-  const sock = makeWASocket({
+  const previous = record.sock;
+  const sock = baileys.makeWASocket({
     version,
     auth: state,
     printQRInTerminal: false,
@@ -43,13 +46,15 @@ async function createWhatsAppClient({ userId, record, logger }) {
     markOnlineOnConnect: true,
   });
 
-  record.sock = sock;
+  record.sock = sock; // antes do end: eventos do socket anterior são ignorados
+  previous?.end?.(undefined);
   record.status = record.status === 'reconnecting' ? 'reconnecting' : 'connecting';
   record.qr = null;
 
   sock.ev.on('creds.update', saveCreds);
 
   sock.ev.on('connection.update', async (update) => {
+    if (record.stopped || record.sock !== sock) return;
     const { connection, lastDisconnect, qr } = update;
 
     if (qr) {
@@ -128,12 +133,14 @@ async function createWhatsAppClient({ userId, record, logger }) {
         '⏳ Tentando reconectar'
       );
 
-      record.reconnectTimer = setTimeout(() => {
+      const reconnect = () => {
         record.reconnectTimer = null;
         createWhatsAppClient({ userId, record, logger }).catch((err) => {
-          logger.error({ err: err.message }, 'Falha na reconexão');
+          logger.error({ err: err.message }, 'Falha na reconexão, nova tentativa');
+          if (!record.stopped) record.reconnectTimer = setTimeout(reconnect, config.reconnectMaxMs);
         });
-      }, delay);
+      };
+      record.reconnectTimer = setTimeout(reconnect, delay);
     }
   });
 

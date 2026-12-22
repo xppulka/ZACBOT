@@ -1,16 +1,26 @@
 /**
- * Middleware simples de autenticação por API key.
- * Espera header: x-api-key: <chave>
+ * Autenticação por API key (header x-api-key), em tempo constante:
+ * compara os hashes, então nem o tamanho da chave vaza pelo tempo.
  */
+const { createHash, timingSafeEqual } = require('crypto');
 const config = require('../config');
 
-module.exports = function apiKeyAuth(req, res, next) {
+const digest = (v) => createHash('sha256').update(String(v)).digest();
+const expected = digest(config.apiKey);
+
+function hasValidKey(req) {
   const provided = req.header('x-api-key');
-  if (!provided || provided !== config.apiKey) {
+  return !!provided && timingSafeEqual(digest(provided), expected);
+}
+
+function apiKeyAuth(req, res, next) {
+  if (!hasValidKey(req)) {
     return res.status(401).json({
       error: 'unauthorized',
       message: 'API key inválida ou ausente',
     });
   }
   next();
-};
+}
+
+module.exports = { apiKeyAuth, hasValidKey };
