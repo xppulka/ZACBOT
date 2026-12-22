@@ -179,6 +179,7 @@ async function processJob(record, key, job) {
   if (!(await update(userId, key, job)) || !canWork(record)) return undefined;
 
   record.lastActivityAt = Date.now();
+  let step = 'lookup';
   try {
     const jid = await findJid(record.sock, job.variants);
     if (!jid) {
@@ -191,6 +192,7 @@ async function processJob(record, key, job) {
     job.maybeSent = true;
     if (!(await update(userId, key, job))) return undefined;
 
+    step = 'send';
     const reply = await sendTextConfirmed(record.sock, jid, job.text, id, cfg.ackTimeoutMs);
     schedulePause(record);
     if (reply.error) throw new Error(reply.error);
@@ -202,7 +204,7 @@ async function processJob(record, key, job) {
     return await finish(userId, key, job, { state: 'sent', to: jid, id });
   } catch (err) {
     // O job continua na frente da fila e volta com o mesmo ID de mensagem
-    logger.warn({ userId, attempt: job.attempts, err: err.message }, 'Envio não confirmado, vai repetir');
+    logger.warn({ userId, step, attempt: job.attempts, err: err.message }, 'Envio não confirmado, vai repetir');
     record.nextSendAt = Math.max(record.nextSendAt || 0, Date.now() + cfg.retryDelayMs * job.attempts);
     return undefined;
   }

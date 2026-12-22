@@ -56,7 +56,7 @@ async function startInstance({ redis, wa, env = {}, socketOptions = {} }) {
   const make = baileys.makeWASocket;
   baileys.makeWASocket = (config) => {
     configs.push(config);
-    return make({ ...config, waWebSocketUrl: wa.url, ...socketOptions });
+    return make({ ...config, waWebSocketUrl: wa.url, noiseCertificateRoot: wa.certificateRoot, ...socketOptions });
   };
   // manager.js desestrutura getWaVersion: precisa ser carregado depois da troca
   const notify = require(path.join(SRC, 'services/notify/manager.js'));

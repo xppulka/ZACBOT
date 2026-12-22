@@ -11,6 +11,31 @@ const B = require('@whiskeysockets/baileys');
 
 const { Curve, proto, encodeBinaryNode, decodeBinaryNode } = B;
 const HOST = 's.whatsapp.net';
+const silent = require('pino')({ level: 'silent' });
+
+// Cada conta tem também um identificador privado (LID): é por ele que o
+// WhatsApp entrega chaves e aparelhos.
+const lidOf = (digits) => `9${digits}`;
+const digitsOf = (jid) => {
+  const { user, server } = B.jidDecode(jid);
+  return server === 'lid' ? user.slice(1) : user;
+};
+
+/** Cadeia de certificados que o cliente confere: raiz > intermediário > chave do servidor. */
+function makeCertificate(serverKey) {
+  const [root, middle] = [Curve.generateKeyPair(), Curve.generateKeyPair()];
+  const cert = (serial, issuerSerial, key, signer) => {
+    const details = proto.CertChain.NoiseCertificate.Details.encode({ serial, issuerSerial, key }).finish();
+    return { details, signature: Curve.sign(signer.private, details) };
+  };
+  return {
+    root: { publicKey: root.public, serial: 0 },
+    chain: proto.CertChain.encode({
+      intermediate: cert(1, 0, middle.public, root),
+      leaf: cert(2, 1, serverKey.public, middle),
+    }).finish(),
+  };
+}
 const iv = (n) => {
   const b = Buffer.alloc(12);
   b.writeUInt32BE(n, 8);
@@ -112,8 +137,7 @@ class Connection extends EventEmitter {
     await n.mix(Curve.sharedKey(eph.private, clientHello.ephemeral));
     const encStatic = n.encrypt(fixed.public);
     await n.mix(Curve.sharedKey(fixed.private, clientHello.ephemeral));
-    const details = proto.CertChain.NoiseCertificate.Details.encode({ issuerSerial: 0 }).finish();
-    const payload = n.encrypt(proto.CertChain.encode({ intermediate: { details } }).finish());
+    const payload = n.encrypt(this.server.certificate);
     this.raw(proto.HandshakeMessage.encode({
       serverHello: { ephemeral: eph.public, static: encStatic, payload },
     }).finish());
@@ -157,7 +181,8 @@ function makeRecipient() {
   };
   const preKey = Curve.generateKeyPair();
   store['pre-key'] = { 1: preKey };
-  const repo = B.DEFAULT_CONNECTION_CONFIG.makeSignalRepository({ creds, keys });
+  const auth = { creds, keys: B.addTransactionCapability(keys, silent, { maxCommitRetries: 1, delayBetweenTriesMs: 1 }) };
+  const repo = B.DEFAULT_CONNECTION_CONFIG.makeSignalRepository(auth, silent, async () => []);
   return { creds, preKey, repo };
 }
 
@@ -165,6 +190,9 @@ class FakeWhatsApp extends EventEmitter {
   constructor() {
     super();
     this.staticKey = Curve.generateKeyPair();
+    const { root, chain } = makeCertificate(this.staticKey);
+    this.certificateRoot = root;
+    this.certificate = chain;
     this.connections = [];
     this.messages = []; // { id, to, from, text, node, conn }
     this.accounts = new Map(); // dígitos digitados -> dígitos registrados
@@ -173,6 +201,7 @@ class FakeWhatsApp extends EventEmitter {
     this.errors = [];
     this.qrCount = 6;
     this.lookups = 0;
+    this.refusedKeys = 0;
     this.ackError = null;
     this.muteAcks = false;
     this.nextDevice = 1;
@@ -202,8 +231,9 @@ class FakeWhatsApp extends EventEmitter {
   }
 
   recipient(jid) {
-    if (!this.recipients.has(jid)) this.recipients.set(jid, makeRecipient());
-    return this.recipients.get(jid);
+    const digits = digitsOf(jid);
+    if (!this.recipients.has(digits)) this.recipients.set(digits, makeRecipient());
+    return this.recipients.get(digits);
   }
 
   onLogin(conn) {
@@ -216,7 +246,7 @@ class FakeWhatsApp extends EventEmitter {
         if (c !== conn && c.jid === conn.jid && c.ready) c.streamError(440); // tomou o lugar
       }
       conn.ready = true;
-      conn.send({ tag: 'success', attrs: { lid: `9${conn.user}@lid` } });
+      conn.send({ tag: 'success', attrs: { lid: `${lidOf(conn.user)}@lid` } });
       conn.send({ tag: 'ib', attrs: {}, content: [{ tag: 'offline', attrs: { count: '0' } }] });
       this.emit('login', conn);
       return undefined;
@@ -263,7 +293,7 @@ class FakeWhatsApp extends EventEmitter {
               details: signed, hmac: B.hmacSign(signed, Buffer.from(advSecret, 'base64')),
             }).finish(),
           },
-          { tag: 'device', attrs: { jid: `${phone}:${device}@${HOST}`, lid: `9${phone}:${device}@lid` } },
+          { tag: 'device', attrs: { jid: `${phone}:${device}@${HOST}`, lid: `${lidOf(phone)}:${device}@lid` } },
           { tag: 'platform', attrs: { name: 'android' } },
         ],
       }],
@@ -284,6 +314,15 @@ class FakeWhatsApp extends EventEmitter {
     }
     if (child?.tag === 'count') return reply([{ tag: 'count', attrs: { value: '30' } }]);
     if (child?.tag === 'usync') return this.onUsync(node, child, reply);
+    // Desde dez/2026 o WhatsApp recusa pedido de chaves pelo número de telefone
+    if (child?.tag === 'key' && child.content.some((u) => B.jidDecode(u.attrs.jid).server !== 'lid')) {
+      this.refusedKeys += 1;
+      return conn.send({
+        tag: 'iq',
+        attrs: { id: node.attrs.id, type: 'error', from: HOST },
+        content: [{ tag: 'error', attrs: { code: '400', text: 'bad-request' } }],
+      });
+    }
     if (child?.tag === 'key') return reply([{ tag: 'list', attrs: {}, content: child.content.map((u) => this.bundle(u.attrs.jid)) }]);
     return reply();
   }
@@ -308,11 +347,14 @@ class FakeWhatsApp extends EventEmitter {
       list = users.map((u) => ({
         tag: 'user',
         attrs: { jid: u.attrs.jid },
-        content: [{
-          tag: 'devices',
-          attrs: {},
-          content: [{ tag: 'device-list', attrs: {}, content: [{ tag: 'device', attrs: { id: '0' } }] }],
-        }],
+        content: [
+          ...(query.includes('devices') ? [{
+            tag: 'devices',
+            attrs: {},
+            content: [{ tag: 'device-list', attrs: {}, content: [{ tag: 'device', attrs: { id: '0' } }] }],
+          }] : []),
+          { tag: 'lid', attrs: { val: `${lidOf(digitsOf(u.attrs.jid))}@lid` } },
+        ],
       }));
     }
     return reply([{ tag: 'usync', attrs: {}, content: [{ tag: 'list', attrs: {}, content: list }] }]);
@@ -351,9 +393,9 @@ class FakeWhatsApp extends EventEmitter {
   async onMessage(conn, node) {
     const { id, to } = node.attrs;
     if (node.attrs.category === 'peer') return;
-    const { user } = B.jidDecode(to);
+    const user = digitsOf(to);
     const targets = node.content.find((c) => c.tag === 'participants').content;
-    const target = targets.find((t) => B.jidDecode(t.attrs.jid).user === user);
+    const target = targets.find((t) => digitsOf(t.attrs.jid) === user);
     const { type } = target.content[0].attrs;
     const plain = await this.recipient(target.attrs.jid).repo.decryptMessage({
       jid: conn.jid, type, ciphertext: target.content[0].content,

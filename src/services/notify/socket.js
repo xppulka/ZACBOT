@@ -14,7 +14,8 @@ const baileys = require('../../utils/baileys');
 const silent = pino({ level: 'silent' });
 
 // Notificações que mantêm a conexão e o pareamento; o resto só é confirmado
-const NOTIFICATIONS = new Set(['encrypt', 'devices', 'link_code_companion_reg']);
+// (`privacy_token` traz o passe que o WhatsApp exige nas conversas individuais)
+const NOTIFICATIONS = new Set(['encrypt', 'devices', 'link_code_companion_reg', 'privacy_token']);
 
 const BROWSER_QR = ['Ordemfy', 'Chrome', '1.0.0'];
 // O pareamento por código recusa nomes que não sejam de sistemas conhecidos
@@ -79,11 +80,9 @@ function makeSendOnly(sock, creds) {
   };
   const ack = (node) => {
     const { attrs } = node;
-    const unavailable =
-      Array.isArray(node.content) && node.content.some((c) => c.tag === 'unavailable');
     const reply = { id: attrs.id, to: attrs.from, class: node.tag };
     for (const k of ['participant', 'recipient', 'type']) if (attrs[k]) reply[k] = attrs[k];
-    if (node.tag === 'message' && unavailable) reply.from = creds.me?.id;
+    if (node.tag === 'message') reply.from = creds.me?.id;
     Promise.resolve(sock.sendNode({ tag: 'ack', attrs: reply })).catch(() => {});
   };
 
@@ -108,6 +107,10 @@ function makeSendOnly(sock, creds) {
   sock.ev.on('creds.update', ({ me }) => {
     if (me?.name) Promise.resolve(sock.sendPresenceUpdate('unavailable')).catch(() => {});
   });
+
+  // Status dos contatos: sem confirmação o WhatsApp derruba a conexão a cada 50 min
+  ws.removeAllListeners('CB:status');
+  ws.on('CB:status', ack);
 
   const handleNotification = passthrough('CB:notification');
   ws.on('CB:notification', (node) => {

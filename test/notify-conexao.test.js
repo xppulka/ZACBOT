@@ -42,14 +42,19 @@ test('modo notify: só confirma mensagens recebidas, sem abrir, registrar nem re
   });
   conn.send({ tag: 'call', attrs: { id: 'C1', from, t: '1' }, content: [{ tag: 'offer', attrs: { 'call-id': 'x', from } }] });
   conn.send({ tag: 'notification', attrs: { id: 'N1', from, type: 'picture', t: '1' }, content: [{ tag: 'set', attrs: {} }] });
+  conn.send({
+    tag: 'status',
+    attrs: { id: 'S1', from: 'status@broadcast', participant: from, type: 'text', t: '1' },
+    content: [{ tag: 'enc', attrs: { v: '2', type: 'skmsg' }, content: Buffer.from('conteudo') }],
+  });
   conn.send({ tag: 'chatstate', attrs: { from } }); // vazio: derruba o Baileys padrão
   conn.send({ tag: 'ib', attrs: {}, content: [{ tag: 'dirty', attrs: { type: 'groups' } }] });
 
   const acks = await waitUntil(() => {
     const a = conn.received.filter((n) => n.tag === 'ack').map((n) => n.attrs.id);
-    return a.length === 3 && a;
+    return a.length === 4 && a;
   });
-  assert.deepEqual(acks.sort(), ['C1', 'IN1', 'N1']);
+  assert.deepEqual(acks.sort(), ['C1', 'IN1', 'N1', 'S1']);
   await sleep(150);
   assert.equal(conn.received.some((n) => n.tag === 'receipt'), false, 'não pede reenvio nem marca leitura');
   assert.equal(conn.received.some((n) => n.content?.[0]?.tag === 'participating'), false, 'não lista grupos');
