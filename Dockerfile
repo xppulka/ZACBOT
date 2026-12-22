@@ -1,32 +1,26 @@
-# Multi-stage build pra imagem final pequena
+# Tudo que o Railway precisa está aqui; o resto se configura no painel (README).
 FROM node:20-alpine AS deps
-# git é necessário pq o Baileys (e algumas libs) podem vir de repositórios git
-RUN apk add --no-cache git python3 make g++
+# git: a libsignal do Baileys vem do GitHub
+RUN apk add --no-cache git
 WORKDIR /app
-COPY package*.json ./
-RUN npm install --omit=dev --no-audit --no-fund
+COPY package.json package-lock.json ./
+RUN npm ci --omit=dev --no-audit --no-fund
 
-FROM node:20-alpine AS runtime
+FROM node:20-alpine
 WORKDIR /app
 ENV NODE_ENV=production
-
-# ffmpeg do sistema é fallback caso o binário do ffmpeg-static não rode no Alpine.
-# libstdc++ é runtime necessário pra alguns binários nativos.
+# ffmpeg só serve ao envio de áudio do modo com webhook
 RUN apk add --no-cache ffmpeg libstdc++
-
-# Dependências
 COPY --from=deps /app/node_modules ./node_modules
-COPY package*.json ./
+COPY package.json ./
 COPY src ./src
+COPY scripts ./scripts
 
-# Usuário não-root
-RUN addgroup -g 1001 -S nodejs && adduser -S nodejs -u 1001 -G nodejs
-USER nodejs
-
+USER node
 EXPOSE 3000
 
-# Healthcheck (Railway/Render também fazem o seu)
 HEALTHCHECK --interval=30s --timeout=5s --start-period=15s --retries=3 \
-  CMD node -e "require('http').get('http://localhost:'+ (process.env.PORT||3000) +'/health', r => process.exit(r.statusCode===200?0:1)).on('error', () => process.exit(1))"
+  CMD node -e "fetch('http://127.0.0.1:'+(process.env.PORT||3000)+'/health').then(r=>process.exit(r.ok?0:1),()=>process.exit(1))"
 
+# Sem npm no meio: o SIGTERM precisa chegar ao processo para desligar sem perder avisos
 CMD ["node", "src/server.js"]

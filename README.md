@@ -1,260 +1,203 @@
-# WhatsApp Baileys Backend — v2.0 (Redis + Multi-tenant)
+# ZACBOT: avisos por WhatsApp
 
-Backend Node.js multiusuário para WhatsApp Web via [Baileys](https://github.com/WhiskeySockets/Baileys), com **persistência em Redis**, isolamento real por `userId` e webhook assinado com HMAC.
+Servidor Node.js que liga o WhatsApp de cada empresa (via [Baileys](https://github.com/WhiskeySockets/Baileys)) e envia mensagens por HTTP. As sessões ficam no Redis e sobrevivem a reinícios.
 
-## Por que v2
+Há dois modos por sessão:
 
-A v1 salvava sessões em arquivos locais (`auth_info/`). Em hospedagem efêmera (Railway, Render, Fly.io), isso causa **perda de sessão a cada redeploy** — clientes precisam escanear QR de novo. A v2 corrige isso:
+- **`notify`** (usado pelo Ordemfy): só envia avisos de texto. Não abre, não registra e não repassa mensagens recebidas.
+- **com webhook** (sem `mode`): recebe mensagens, repassa ao `LOVABLE_WEBHOOK_URL` e responde. Detalhes no fim.
 
-- ✅ Credenciais Baileys armazenadas em **Redis** (sobrevive a restarts)
-- ✅ Multi-tenant real: `userId` validado, sessões isoladas por namespace
-- ✅ Webhook **assinado com HMAC-SHA256** + idempotency key
-- ✅ **Dead-letter queue** em Redis para webhooks que falham todos os retries
-- ✅ Reconexão com **backoff exponencial + jitter**
-- ✅ **Debounce** de mensagens em rajada por contato
-- ✅ Healthcheck com status do Redis e contagem de sessões
+A conexão não é oficial da Meta: o WhatsApp pode bloquear números novos ou que enviem em massa.
 
-## Endpoints
+## API do modo notify
 
-Todos exigem header `x-api-key: <API_KEY>`, exceto `/health`.
+Tudo em `/session` exige o header `x-api-key`. Erros têm sempre o formato `{ "error": "codigo", "message": "texto" }`. `userId` casa com `^[a-zA-Z0-9_-]{3,64}$` (UUID serve).
 
-| Método | Rota                      | Body / Params                            | Descrição                                |
-|--------|---------------------------|------------------------------------------|------------------------------------------|
-| GET    | `/health`                 | —                                        | Status do servidor + Redis + sessões     |
-| POST   | `/session/start`          | `{ userId }`                             | Cria/inicia sessão, retorna QR se novo   |
-| GET    | `/session/status/:userId` | —                                        | Estado atual + QR (se aguardando)        |
-| GET    | `/session/list`           | —                                        | Lista todas as sessões em memória        |
-| POST   | `/session/send`           | `{ userId, number, message }`            | Envia mensagem                           |
-| POST   | `/session/stop`           | `{ userId }`                             | Encerra sessão e limpa credenciais       |
+### `POST /session/start`
 
-`userId` deve casar com `^[a-zA-Z0-9_-]{3,64}$`.
+```json
+{ "userId": "uuid-da-conexao", "mode": "notify" }
+```
 
-## Estados de sessão
+`200` com o estado (abaixo). Pode ser chamado de novo a qualquer momento: devolve o estado atual, adianta a próxima tentativa se a sessão caiu e gera outro QR depois de `qr_expired` ou `logged_out`.
 
-- `not_started` — nunca foi iniciada
-- `connecting` — iniciando socket
-- `waiting_qr` — QR gerado, aguardando scan
-- `connected` — pronta pra enviar/receber
-- `reconnecting` — caiu, tentando reconectar (backoff exponencial)
-- `disconnected` — desconectada (esgotou tentativas ou foi substituída)
-- `logged_out` — deslogada do lado do WhatsApp; precisa novo `/session/start`
+Erros: `400 invalid_userId`, `400 invalid_mode`, `409 mode_conflict`, `429 max_sessions_reached`, `503 shutting_down`.
 
-## Webhook (mensagens recebidas)
-
-O backend faz `POST` no `LOVABLE_WEBHOOK_URL` com:
+### `GET /session/status/:userId`
 
 ```json
 {
-  "userId": "cliente_123",
-  "messageId": "3EB0xxx",
-  "from": "5511999998888",
-  "fromName": "Fulano",
-  "message": "oi tudo bem",
-  "messageType": "text",
-  "timestamp": 1729450000000,
-  "isReply": false,
-  "quotedMessageId": null,
-  "groupedCount": 1
+  "userId": "uuid-da-conexao",
+  "mode": "notify",
+  "status": "waiting_qr",
+  "qr": "data:image/png;base64,...",
+  "pairingCode": null,
+  "phone": null,
+  "lastError": null,
+  "reconnectAttempts": 0
 }
 ```
 
-Headers:
-- `x-api-key`: o mesmo `API_KEY`
-- `x-webhook-signature`: HMAC-SHA256(body, WEBHOOK_SECRET) em hex
-- `x-idempotency-key`: igual ao `messageId` (use pra deduplicar)
+| `status` | Significado | O que fazer |
+|---|---|---|
+| `not_started` | Não existe sessão nem credencial | `start` |
+| `connecting` | Abrindo conexão | esperar |
+| `waiting_qr` | QR (`qr`) ou código (`pairingCode`) na tela | ler no celular |
+| `qr_expired` | Ninguém leu a tempo; parou de tentar | `start` |
+| `connected` | Pronta para enviar; `phone` é o número | |
+| `reconnecting` | Queda curta. Com `"restoring": true`, há credencial no Redis e o servidor ainda vai conectar (boot ou troca de versão) | esperar |
+| `disconnected` | Fora há muito tempo; segue tentando a cada 15 min | esperar ou `start` |
+| `logged_out` | Aparelho removido no celular; credenciais apagadas | `start` |
 
-**Resposta esperada do Lovable:** JSON `{ "response": "texto a enviar" }`. Se vier vazio ou não-string, nada é enviado.
+`lastError`: `null` ou `logged_out`, `qr_expired`, `forbidden`, `client_outdated`, `timed_out`, `multidevice_mismatch`, `connection_closed`, `connection_replaced`, `bad_session`, `service_unavailable`, `connection_failed`, `credentials_missing`, `code_NNN`.
 
-### Validar a assinatura no Lovable (exemplo)
+### `POST /session/pairing-code`
 
-```js
-import crypto from 'crypto'
+Para quem usa o sistema no mesmo celular do WhatsApp e não tem como ler o QR. Dispensa o `start`.
 
-const body = await request.text()
-const signature = request.headers.get('x-webhook-signature')
-const expected = crypto
-  .createHmac('sha256', process.env.WEBHOOK_SECRET)
-  .update(body)
-  .digest('hex')
-
-if (signature !== expected) return new Response('Unauthorized', { status: 401 })
-const payload = JSON.parse(body)
+```json
+{ "userId": "uuid-da-conexao", "phone": "11987654321" }
 ```
+
+`200 { "code": "ABCD1234" }`. No celular: Aparelhos conectados → Conectar um aparelho → Conectar com número de telefone. Repetir em menos de 1 min devolve o mesmo código. O código vence com a janela de pareamento (cerca de 2 min e meio) e o estado passa a `qr_expired`.
+
+Erros: `400 missing_fields`, `400 invalid_phone`, `409 already_paired`, `409 mode_conflict`, `429 max_sessions_reached`, `503 shutting_down`, `503 try_again`, `504 pairing_code_timeout`.
+
+### `POST /session/status-batch`
+
+```json
+{ "userIds": ["uuid-1", "uuid-2"] }
+```
+
+Até 200 por chamada, sem QR, na mesma ordem: `200 { "sessions": [{ "userId", "status", "phone", "lastError" }] }`. Erros: `400 invalid_userIds`, `400 invalid_userId`.
+
+### `POST /session/send`
+
+```json
+{ "userId": "uuid-da-conexao", "number": "(11) 98765-4321", "message": "Sua OS está pronta", "idempotencyKey": "os-123:pronta" }
+```
+
+`number` aceita com ou sem 55 e com ou sem o 9º dígito; número estrangeiro deve começar com `+`. `idempotencyKey`: até 200 caracteres entre letras, números e `_ . : -`; vale por 7 dias e por `userId`. Sem ela, o servidor cria uma e devolve.
+
+| HTTP | Corpo | Significado |
+|---|---|---|
+| `200` | `{ ok: true, status: "sent", to, id, idempotencyKey, replayed }` | O WhatsApp confirmou. `replayed: true` = era repetição, nada saiu de novo |
+| `202` | `{ ok: false, status: "queued", idempotencyKey, replayed }` | Aceito e ainda na fila. **Repita o mesmo pedido, com a mesma chave e o mesmo `userId`**, para saber o resultado |
+| `400` | `missing_fields`, `invalid_message` (até 4096), `invalid_number`, `invalid_idempotencyKey`, `invalid_userId` | Corrigir o pedido |
+| `409` | `session_not_connected` | Não saiu; a chave continua livre |
+| `409` | `idempotency_key_conflict` | A chave já foi usada com outro número ou texto |
+| `410` | `expired` | Passou de 30 min na fila e foi descartado |
+| `422` | `number_not_on_whatsapp` | Definitivo para esta chave |
+| `429` | `queue_full` | 200 avisos na fila deste número |
+| `502` | `message_rejected` (com `providerCode`), `send_failed` | Recusado, ou sem confirmação depois de 5 tentativas (pode ter chegado) |
+| `503` | `shutting_down` | Reiniciando; repita |
+
+Depois de um `202`, não troque de número: o aviso pode sair pelo primeiro e o cliente receberia dois. Espere um resultado definitivo.
+
+O tempo limite do cliente HTTP deve passar de `NOTIFY_HTTP_WAIT_MS` (20 s); 30 s é uma boa escolha.
+
+### `POST /session/stop`
+
+`{ "userId" }` → `200 { ok: true, userId }`. Remove o servidor da lista de aparelhos conectados do celular (se estiver conectado), apaga as credenciais e descarta a fila.
+
+### `GET /health`
+
+Público: `{ "ok": true }`, ou `503` com o Redis fora. Com `x-api-key`, inclui memória, sessões por estado e tamanho da fila morta. `GET /session/list` lista as sessões desta instância.
+
+## Como funciona
+
+- **Privacidade.** No modo notify, os manipuladores do Baileys que descriptografam mensagens são trocados por um que só confirma o recebimento. Passam apenas mensagens de serviço do próprio celular (chaves e fim do pareamento). Telefone e texto não vão para o log.
+- **O que fica no Redis.** O texto do aviso, por 72 h, porque o WhatsApp pede reenvio quando o aparelho do cliente não consegue descriptografar; sem ele o cliente vê "Aguardando mensagem". O resultado do envio (com o telefone de destino), por 7 dias. As credenciais, até o `stop`.
+- **Ritmo.** Uma fila por número conectado, com intervalo aleatório de 4 a 12 s.
+- **Queda no meio do envio.** O ID da mensagem é calculado a partir da chave de idempotência, então a nova tentativa sai com o mesmo ID.
+- **Duas instâncias.** Cada sessão tem uma trava no Redis (30 s, renovada a cada 10 s). A segunda instância responde consultas e aceita envios, mas só conecta quando a primeira solta a trava ou some.
+- **Desligamento (SIGTERM).** Quem espera recebe `202`, o envio em curso termina, a fila fica no Redis e a próxima instância continua.
 
 ## Variáveis de ambiente
 
-Veja `.env.example`. Essenciais:
+| Variável | Padrão | |
+|---|---|---|
+| `API_KEY` | obrigatória | `openssl rand -hex 32` |
+| `REDIS_URL` | obrigatória | Use persistência (AOF): perder o Redis é perder os pareamentos |
+| `PORT` | `3000` | O Railway define |
+| `LOG_LEVEL` | `info` | |
+| `MAX_SESSIONS_PER_INSTANCE` | `300` | Teto para sessões novas; as já pareadas sempre são restauradas |
+| `RESTORE_STAGGER_MS` | `250` | Espera entre sessões restauradas no boot |
+| `RECONNECT_INITIAL_MS` / `RECONNECT_MAX_MS` | `3000` / `60000` | Espera crescente |
+| `RECONNECT_MAX_ATTEMPTS` | `10` | Depois disso, notify passa ao intervalo longo |
+| `NOTIFY_RECONNECT_LONG_MS` | `900000` | |
+| `NOTIFY_RECONNECT_GRACE_MS` | `60000` | Queda mais curta que isso ainda aceita avisos |
+| `NOTIFY_SEND_INTERVAL_MIN_MS` / `_MAX_MS` | `4000` / `12000` | Ritmo por número |
+| `NOTIFY_HTTP_WAIT_MS` | `20000` | Espera do `send` antes do `202` |
+| `NOTIFY_ACK_TIMEOUT_MS` | `15000` | Espera da confirmação do WhatsApp |
+| `NOTIFY_MAX_ATTEMPTS` / `NOTIFY_RETRY_DELAY_MS` | `5` / `5000` | |
+| `NOTIFY_QUEUE_MAX` / `NOTIFY_QUEUE_MAX_AGE_MIN` | `200` / `30` | |
+| `NOTIFY_IDEMPOTENCY_DAYS` | `7` | |
+| `NOTIFY_RETRY_STORE_HOURS` | `72` | |
+| `NOTIFY_LOCK_TTL_MS` / `NOTIFY_LOCK_RENEW_MS` / `NOTIFY_RECONCILE_MS` | `30000` / `10000` / `5000` | Trava entre instâncias |
+| `NOTIFY_CONNECT_TIMEOUT_MS` / `NOTIFY_QR_WINDOW_MS` | `90000` / `200000` | |
+| `SHUTDOWN_GRACE_MS` | `10000` | Precisa ser menor que a drenagem do Railway |
+| `LEGACY_CLEANUP` | vazia | `simular` ou `apagar`; veja abaixo |
+| `WEBHOOK_SECRET` | vazia | Só o modo com webhook |
+| `LOVABLE_WEBHOOK_URL`, `WEBHOOK_RETRY_ATTEMPTS`, `RESPONSE_DELAY_MIN_MS`, `RESPONSE_DELAY_MAX_MS`, `MESSAGE_DEBOUNCE_MS` | | Só o modo com webhook |
 
-```
-API_KEY=<openssl rand -hex 32>
-WEBHOOK_SECRET=<openssl rand -hex 32>
-LOVABLE_WEBHOOK_URL=https://seu-projeto.lovable.app/api/whatsapp/webhook
-REDIS_URL=redis://...
-```
+## Railway
 
----
+O `Dockerfile` basta; não há `railway.json`. Configure no painel do serviço:
 
-## 🚀 Deploy no Railway (recomendado)
+| Onde | Valor |
+|---|---|
+| Build | Dockerfile, sem Custom Start Command |
+| Healthcheck Path | `/health` |
+| Healthcheck Timeout | `60` s |
+| Restart Policy | On Failure, 10 tentativas |
+| Réplicas | `1` |
+| Overlap | `0` a `10` s (a trava impede disputa, mas a nova só conecta quando a antiga sai) |
+| Draining | `20` s. **Sem isso o padrão é 0**: o processo é morto junto com o SIGTERM, e a nova instância espera a trava vencer (30 s) |
 
-1. **Crie o projeto no Railway:** https://railway.app/new
-2. **Adicione o plugin Redis:** dentro do projeto, `+ New` → `Database` → `Add Redis`. A `REDIS_URL` é injetada automaticamente.
-3. **Suba o código no GitHub** (essa pasta `backend-baileys/`) e conecte: `+ New` → `GitHub Repo`.
-4. **Configure as variáveis** em `Variables`:
-   - `API_KEY` (gere com `openssl rand -hex 32`)
-   - `WEBHOOK_SECRET` (gere com `openssl rand -hex 32`)
-   - `LOVABLE_WEBHOOK_URL` (depois que tiver o webhook no painel Lovable)
-   - As demais são opcionais — defaults estão no `.env.example`.
-5. **Healthcheck:** Railway lê `railway.json` e usa `/health`.
-6. Deploy automático a cada push.
+Os dois últimos também existem como variáveis: `RAILWAY_DEPLOYMENT_OVERLAP_SECONDS` e `RAILWAY_DEPLOYMENT_DRAINING_SECONDS`.
 
-> ⚠️ **Não use o disco do Railway pra Baileys.** É efêmero — perde tudo no redeploy. Por isso a v2 obriga Redis.
+### Limpeza do modo com webhook
 
-### Alternativa: Upstash Redis (free tier)
-
-Se preferir Redis gerenciado externo:
-1. Crie em https://upstash.com (free tier 10k commands/dia)
-2. Copie a `REDIS_URL` (formato `rediss://default:senha@xxx.upstash.io:6379`)
-3. Cole em `REDIS_URL` no Railway (em vez do plugin)
-
----
-
-## 💻 Rodando localmente
-
-### Opção A — Docker Compose (mais fácil)
-
-```bash
-cd backend-baileys
-cp .env.example .env
-# edite .env e preencha API_KEY, WEBHOOK_SECRET, LOVABLE_WEBHOOK_URL
-docker compose up --build
-```
-
-### Opção B — Node + Redis local
+Apaga sessões antigas, credenciais e a fila morta (que guarda conversas de clientes). Nunca toca em conexões notify.
 
 ```bash
-# 1. Suba um Redis local
-docker run -d -p 6379:6379 redis:7-alpine
-
-# 2. Configure
-cd backend-baileys
-cp .env.example .env
-# edite .env (REDIS_URL=redis://localhost:6379)
-
-# 3. Instale e rode
-npm install
-npm start
+node scripts/limpar-legado.js            # só mostra
+node scripts/limpar-legado.js --apagar   # apaga, sem volta
 ```
 
-Servidor sobe em `http://localhost:3000`.
+Sem terminal: defina `LEGACY_CLEANUP=simular`, faça o deploy e leia o log; depois `apagar`, e remova a variável em seguida, porque ela age a cada boot.
 
----
-
-## 🧪 Testando os endpoints
+## Desenvolvimento
 
 ```bash
-API=http://localhost:3000
-KEY=sua-api-key
-
-# Healthcheck
-curl $API/health
-
-# Iniciar sessão (retorna QR como data URL)
-curl -X POST $API/session/start \
-  -H "x-api-key: $KEY" \
-  -H "Content-Type: application/json" \
-  -d '{"userId":"cliente_001"}'
-
-# Ver QR
-curl $API/session/status/cliente_001 -H "x-api-key: $KEY"
-
-# Listar sessões
-curl $API/session/list -H "x-api-key: $KEY"
-
-# Enviar mensagem
-curl -X POST $API/session/send \
-  -H "x-api-key: $KEY" \
-  -H "Content-Type: application/json" \
-  -d '{"userId":"cliente_001","number":"5511999998888","message":"oi do bot"}'
-
-# Encerrar
-curl -X POST $API/session/stop \
-  -H "x-api-key: $KEY" \
-  -H "Content-Type: application/json" \
-  -d '{"userId":"cliente_001"}'
+cp .env.example .env   # preencha API_KEY e REDIS_URL
+npm ci && npm run dev
+npm test
 ```
 
-### Visualizar QR no navegador
+Os testes usam o Baileys real ligado a um servidor de WhatsApp de mentira (`test/helpers/fakeWhatsApp.js`) e um Redis em memória. Nenhum número real. Com `TEST_REDIS_URL=redis://127.0.0.1:6379/15` rodam contra um Redis de verdade (**o banco indicado é apagado**).
 
-O retorno traz `qr` como `data:image/png;base64,...`. Cole no navegador ou num HTML:
-
-```html
-<img src="COLE_O_DATA_URL_AQUI" />
-```
-
----
-
-## Arquitetura
+Memória por sessão: `REDIS_URL=... npm run bench:memoria -- 130`.
 
 ```
-┌─────────────┐         ┌────────────────────┐
-│  WhatsApp   │ ◀────▶ │  Baileys Socket    │
-└─────────────┘         │  (por userId)      │
-                        └────────┬───────────┘
-                                 │
-                        ┌────────▼───────────┐
-                        │  sessionManager    │
-                        └────┬──────────┬────┘
-                             │          │
-            ┌────────────────▼──┐   ┌───▼───────────────┐
-            │  Redis            │   │  Webhook          │
-            │  - creds/keys     │   │  (HMAC + retry +  │
-            │  - active set     │   │   DLQ)            │
-            │  - DLQ            │   └───────┬───────────┘
-            └───────────────────┘           │
-                                            ▼
-                                   ┌─────────────────┐
-                                   │  Lovable        │
-                                   └─────────────────┘
+src/
+├── server.js, app.js, config.js
+├── routes/session.js
+├── services/
+│   ├── notify/            # modo notify: manager (conexão), queue (envio), socket (Baileys)
+│   ├── sessionManager.js  # modo com webhook
+│   ├── whatsappClient.js
+│   ├── redisAuthState.js
+│   └── legacyCleanup.js
+└── utils/
 ```
 
-## Estrutura
+## Modo com webhook
 
-```
-backend-baileys/
-├── Dockerfile
-├── docker-compose.yml
-├── railway.json
-├── .env.example
-├── package.json
-└── src/
-    ├── server.js              # Express + healthcheck
-    ├── config.js              # env vars centralizadas
-    ├── middleware/
-    │   ├── auth.js
-    │   └── validateUserId.js
-    ├── routes/
-    │   └── session.js
-    ├── services/
-    │   ├── sessionManager.js  # mapa em memória + Redis
-    │   ├── whatsappClient.js  # Baileys + reconexão + debounce
-    │   └── redisAuthState.js  # substitui useMultiFileAuthState
-    └── utils/
-        ├── logger.js          # pino JSON
-        ├── redis.js           # ioredis singleton
-        └── webhook.js         # HMAC + retry + DLQ
-```
+`POST /session/start { userId }` sem `mode`. Além de `send`, aceita `send-audio`, `send-image`, `presence`, `mark-read` e `GET contact-presence/:userId/:jid`. `idempotencyKey` não vale aqui.
 
-## Troubleshooting
-
-- **`Variável de ambiente obrigatória ausente: REDIS_URL`** — defina no `.env` ou nas variáveis do Railway.
-- **`Redis erro: connect ECONNREFUSED`** — Redis não está rodando. Local: `docker run -d -p 6379:6379 redis:7-alpine`.
-- **QR não aparece** — chame `POST /session/start`, depois polling em `GET /session/status/:userId`.
-- **Sessão fica em `reconnecting`** — veja logs; se `lastError=loggedOut`, escaneie QR de novo.
-- **Assinatura não bate** — confira `WEBHOOK_SECRET` igual nos dois lados.
-
-## Próxima fase
-
-Esta versão entrega infra estável. Próxima fase (painel Lovable): auth, QR UI, memória de conversa, RAG.
+Cada mensagem recebida vira um `POST` em `LOVABLE_WEBHOOK_URL`, com `x-api-key`, `x-webhook-signature` (HMAC-SHA256 do corpo com `WEBHOOK_SECRET`, em hex) e `x-idempotency-key` (igual ao `messageId`). Se a resposta for `{ "response": "texto" }`, o texto é enviado ao contato. Falhas definitivas vão para a fila morta no Redis (`wa:webhook:dlq`).
 
 ## Licença
 
