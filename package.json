@@ -1,19 +1,21 @@
 {
   "name": "whatsapp-baileys-backend",
-  "version": "5.4.1",
-  "description": "Backend multiusuário de WhatsApp Web (Baileys) com persistência em Redis",
+  "version": "6.0.0",
+  "description": "Servidor multiempresa de avisos por WhatsApp (Baileys) com persistência em Redis",
   "main": "src/server.js",
   "type": "commonjs",
   "scripts": {
     "start": "node src/server.js",
-    "dev": "nodemon src/server.js"
+    "dev": "node --watch src/server.js",
+    "test": "node --test --test-concurrency=1 test/",
+    "bench:memoria": "node --expose-gc scripts/medir-memoria.js"
   },
   "engines": {
-    "node": ">=18.0.0"
+    "node": ">=20.19.0"
   },
   "dependencies": {
     "@hapi/boom": "^10.0.1",
-    "@whiskeysockets/baileys": "^6.7.9",
+    "@whiskeysockets/baileys": "6.7.24",
     "cors": "^2.8.5",
     "dotenv": "^16.4.5",
     "express": "^4.21.1",
@@ -23,6 +25,10 @@
     "qrcode": "^1.5.4"
   },
   "devDependencies": {
-    "nodemon": "^3.1.7"
+    "ws": "^8.23.4"
+  },
+  "overrides": {
+    "protobufjs": "^7.6.6",
+    "qs": "^6.16.1"
   }
 }
