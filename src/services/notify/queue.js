@@ -99,7 +99,10 @@ async function submit({ userId, phone, text, key, assertOnline, onQueued }) {
     }
   }
   if (job.hash !== hash) {
-    throw new HttpError(409, 'idempotency_key_conflict', 'A chave já foi usada com outro número ou texto');
+    throw new HttpError(409, 'idempotency_key_conflict', 'A chave já foi usada com outro número ou texto', {
+      state: job.state,
+      ...(job.id && { id: job.id }),
+    });
   }
 
   const deadline = Date.now() + cfg.httpWaitMs;

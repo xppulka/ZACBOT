@@ -85,7 +85,7 @@ Até 200 por chamada, sem QR, na mesma ordem: `200 { "sessions": [{ "userId", "s
 | `202` | `{ ok: false, status: "queued", idempotencyKey, replayed }` | Aceito e ainda na fila. **Repita o mesmo pedido, com a mesma chave e o mesmo `userId`**, para saber o resultado |
 | `400` | `missing_fields`, `invalid_message` (até 4096), `invalid_number`, `invalid_idempotencyKey`, `invalid_userId` | Corrigir o pedido |
 | `409` | `session_not_connected` | Não saiu; a chave continua livre |
-| `409` | `idempotency_key_conflict` | A chave já foi usada com outro número ou texto |
+| `409` | `idempotency_key_conflict` | A chave já foi usada com outro número ou texto. `state` diz o que houve com o primeiro pedido: `sent` (com `id`), `failed` ou `queued` |
 | `410` | `expired` | Passou de 30 min na fila e foi descartado |
 | `422` | `number_not_on_whatsapp` | Definitivo para esta chave |
 | `429` | `queue_full` | 200 avisos na fila deste número |

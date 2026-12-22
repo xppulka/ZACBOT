@@ -32,6 +32,8 @@ test('envia, e a repetição devolve o mesmo resultado sem reenviar', async (t) 
   const c = await send({ idempotencyKey: 'os-1:pronta', message: 'Outro texto' });
   assert.equal(c.status, 409);
   assert.equal(c.body.error, 'idempotency_key_conflict');
+  // Quem repete com outro texto fica sabendo que o primeiro saiu
+  assert.deepEqual([c.body.state, c.body.id], ['sent', a.body.id]);
 
   // Nem telefone nem texto no log, e o registro concluído não guarda o texto
   assert.doesNotMatch(JSON.stringify(app.logs), /987654321|Sua OS/);
