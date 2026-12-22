@@ -1,12 +1,12 @@
 # Tudo que o Railway precisa está aqui; o resto se configura no painel (README).
-FROM node:20-alpine AS deps
+FROM node:24-alpine AS deps
 # git: a libsignal do Baileys vem do GitHub
 RUN apk add --no-cache git
 WORKDIR /app
 COPY package.json package-lock.json ./
 RUN npm ci --omit=dev --no-audit --no-fund
 
-FROM node:20-alpine
+FROM node:24-alpine
 WORKDIR /app
 ENV NODE_ENV=production
 # ffmpeg só serve ao envio de áudio do modo com webhook

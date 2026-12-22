@@ -230,7 +230,9 @@ test('duas instâncias: uma conexão só, e qualquer uma atende', async (t) => {
 
   // Troca de versão: a antiga sai, a nova assume
   await a.close();
-  assert.equal((await b.status(ID)).restoring || (await b.status(ID)).status === 'connected', true);
+  // Uma leitura só: entre duas, a instância nova pode já estar conectando
+  const handover = (await b.status(ID)).status;
+  assert.ok(['reconnecting', 'connecting', 'connected'].includes(handover), handover);
   await b.until(ID, 'connected');
   assert.equal(wa.live.length, 1);
 
